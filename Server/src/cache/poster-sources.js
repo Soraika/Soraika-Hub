@@ -145,10 +145,9 @@ export function staticCandidates(row) {
       if (url && !list.includes(url)) list.push(url)
     }
   } else if (isBgmImage(primary)) {
-    const selfHost = normalizeHost(primary)
-    for (const host of bgmImageHosts()) {
-      if (normalizeHost(host) === selfHost) continue
-      const url = rewriteBgmHost(primary, host)
+    /* Bangumi 图床要多一档「同域名降尺寸」：anibt 只封原图路径，缩略图正常
+       （实测见 bgmCandidates 的注释）。 */
+    for (const url of bgmCandidates(primary)) {
       if (url && !list.includes(url)) list.push(url)
     }
   }
@@ -195,6 +194,102 @@ export function isBgmImage(url) {
 
 /** 把 Bangumi 图床地址换到另一个图床域（**路径原样**，包括 `/r/400/` 那种缩放前缀） */
 export const rewriteBgmHost = rewriteToMirror
+
+/* ── Bangumi 图床的「降尺寸」这一档 ────────────────────────────────────────
+ *
+ * 实测（2026-12，用户群里贴的那张封面）：
+ *
+ *   bgmimg.anibt.net/pic/cover/l/fb/59/376008_JUtHw.jpg      → 403 "Your request was blocked."
+ *   bgmimg.anibt.net/r/800/pic/cover/l/fb/59/376008_JUtHw.jpg → 200 / 115KB
+ *   bgmimg.anibt.net/r/400/pic/cover/l/fb/59/376008_JUtHw.jpg → 200 / 38KB
+ *   lain.bgm.tv/pic/cover/l/fb/59/376008_JUtHw.jpg           → 200 / 297KB（原图不封）
+ *
+ * 也就是说：**这个 CDN 只封原尺寸路径**，同一张图的缩略路径完全正常。
+ * 换 User-Agent / Referer / Accept 全都无效（0.2 秒就回 403，是路径级规则）。
+ *
+ * 所以候选链要多一档：**同一个域名上换个尺寸**。这一档比"换域名"更值 ——
+ * 域名换了可能整站不通（lain 在某些网络直接超时），而缩略图在同域名上几乎必成，
+ * 且海报卡片最宽也就 300px，`/r/800/` 完全够用（详情面板的海报只有 96px）。
+ */
+export const RESIZE_STEPS = Object.freeze([800, 400])
+
+/**
+ * 已知「封原图路径」的图床（实测）
+ * ---------------------------------------------------------------------------
+ * 名单里的域名，原尺寸地址**必定 403**，所以候选链里把缩略图排到前面 ——
+ * 少发一次注定失败的请求（每次 0.2s + 一行 warn 日志）。
+ * 原图仍然留在链尾：万一哪天它放开了，或者个别路径是允许的，还能用上。
+ * 这张表靠实测维护，宁可少列也别乱加（列错了会让所有图先拿一张缩略图）。
+ */
+export const ORIGINAL_BLOCKED_HOSTS = Object.freeze(new Set(['bgmimg.anibt.net']))
+
+/** `/r/800/...` 里的尺寸段 */
+const RESIZE_PATH = /^\/r\/\d+\//i
+
+/** 剥掉尺寸前缀，得到「原图路径」的地址（已经是原图就原样返回） */
+export function stripResize(url) {
+  try {
+    const u = new URL(String(url))
+    if (!RESIZE_PATH.test(u.pathname)) return u.href
+    u.pathname = u.pathname.replace(RESIZE_PATH, '/')
+    return u.href
+  } catch {
+    return String(url || '')
+  }
+}
+
+/** 给一个 BGM 封面地址套上尺寸前缀（`/r/800/pic/cover/...`） */
+export function withResize(url, size) {
+  try {
+    const u = new URL(stripResize(url))
+    u.pathname = `/r/${Number(size)}${u.pathname}`
+    return u.href
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Bangumi 封面的完整候选链（**按命中概率排**）
+ * ---------------------------------------------------------------------------
+ *   ① 库里那条（原样，可能 403）
+ *   ② **同一域名降尺寸**（实测这个 CDN 就是只封原图）
+ *   ③ 换 BGM 图床（原图 + 各尺寸）
+ * 顺序的依据是实测延迟：403 只要 0.2 秒，所以多试两条不痛；
+ * 而"同域名"能省一次 DNS/TLS，所以排在换域名之前。
+ */
+export function bgmCandidates(url) {
+  const list = url ? [String(url)] : []
+  if (!url || !isBgmImage(url)) return list
+  const base = stripResize(url)
+  const host = normalizeHost(url)
+  const blocksOriginal = ORIGINAL_BLOCKED_HOSTS.has(String(host).split(':')[0])
+  const push = (u) => {
+    if (u && !list.includes(u)) list.push(u)
+  }
+
+  /* 已知封原图的域名：先把缩略图排到最前，原图挪到链尾（留着但不指望它） */
+  if (blocksOriginal) {
+    list.length = 0
+    for (const size of RESIZE_STEPS) push(withResize(base, size))
+    push(String(url))
+  } else {
+    /* ② 同域名降尺寸 */
+    for (const size of RESIZE_STEPS) push(withResize(base, size))
+  }
+
+  /* ③ 换图床：先原图再降尺寸（lain 对原图不封，可能一步到位） */
+  const selfHost = normalizeHost(url)
+  for (const host of bgmImageHosts()) {
+    if (normalizeHost(host) === selfHost) continue
+    push(rewriteBgmHost(base, host))
+    for (const size of RESIZE_STEPS) {
+      const resized = withResize(base, size)
+      push(resized ? rewriteBgmHost(resized, host) : null)
+    }
+  }
+  return list
+}
 
 /**
  * 把 Bangumi 图床地址换到**首选域名**（诊断/排错用，**不**用在读路径上）

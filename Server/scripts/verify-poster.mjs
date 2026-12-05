@@ -82,12 +82,18 @@ const ONE_BY_ONE_GIF = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAAB
 /** 假图床：`gone`/`missing` → 404；`placeholder` → 200 + 1×1 GIF；其它 → 200 + 真 JPEG */
 const imageHits = []
 /** dead 永远 404（相当于 mikanani.me：域名活着但图没了）；alive 正常发图（相当于镜像） */
-const mkImageHost = (name, { alwaysFail = false } = {}) =>
+const mkImageHost = (name, { alwaysFail = false, blockOriginal = false } = {}) =>
   createServer((req, res) => {
     imageHits.push({ host: name, path: req.url })
     if (alwaysFail || /gone|missing/i.test(req.url)) {
       res.statusCode = 404
       return res.end('not found')
+    }
+    /* 复刻 anibt 的真实行为：**只封原图路径** `/pic/cover/l/`，
+       同一张图的 `/r/<n>/` 缩略路径正常（实测 2026-12）。 */
+    if (blockOriginal && req.url.includes('/pic/cover/') && !/^\/r\/\d+\//.test(req.url.split('?')[0])) {
+      res.statusCode = 403
+      return res.end('Your request was blocked.')
     }
     /* 200 + 占位图：链接有效、请求成功、magic bytes 合法 —— 就是"没有图像"那种 */
     if (/placeholder/i.test(req.url)) {
@@ -100,10 +106,14 @@ const mkImageHost = (name, { alwaysFail = false } = {}) =>
 
 const dead = mkImageHost('dead', { alwaysFail: true })
 const alive = mkImageHost('alive')
+/** 相当于 bgmimg.anibt.net：原图 403、缩略图 200 */
+const cdn = mkImageHost('cdn', { blockOriginal: true })
 await new Promise((r) => dead.listen(0, '127.0.0.1', r))
 await new Promise((r) => alive.listen(0, '127.0.0.1', r))
+await new Promise((r) => cdn.listen(0, '127.0.0.1', r))
 const deadPort = dead.address().port
 const alivePort = alive.address().port
+const cdnPort = cdn.address().port
 
 /* ── 起服务 ─────────────────────────────────────────────────────────────── */
 const logs = []
@@ -215,6 +225,27 @@ try {
   check(!isBgmImage('https://example.com/pic/cover/l/x.jpg'), '非 bgm 图床不误认')
   check(bgmImageHosts().length >= 2, `BGM 图床表 ${bgmImageHosts().length} 条`)
   check(preferredBgmImage(anibt) === lain, `能算出"另一个图床"上的同一张图 → ${preferredBgmImage(anibt)}`)
+
+  /* 关键：anibt 只封**原图路径**，同图的 /r/800/ 与 /r/400/ 是好的（实测）。
+     所以候选链必须含"同域名降尺寸"，而且排在"换域名"之前（省一次 DNS/TLS）。 */
+  const { bgmCandidates, stripResize, withResize, RESIZE_STEPS, ORIGINAL_BLOCKED_HOSTS } =
+    await import('./../src/cache/poster-sources.js')
+  const chain = bgmCandidates(anibt)
+  check(ORIGINAL_BLOCKED_HOSTS.has('bgmimg.anibt.net'), 'anibt 记在「封原图」名单里')
+  check(chain[0].includes('/r/800/'), `封原图的域名 → 缩略图排第一（少发一次注定失败的请求）→ ${chain[0]}`)
+  check(chain.includes(anibt), '原图仍在链里（万一它放开了）')
+  check(bgmCandidates(lain)[0] === lain, '不封原图的域名 → 库里那条仍排第一')
+  check(chain.includes(`${anibt.replace('/pic/cover/', '/r/800/pic/cover/')}`), '含同域名 /r/800/ 变体')
+  check(
+    chain.findIndex((u) => u.includes('/r/800/')) < chain.findIndex((u) => u.includes('lain.bgm.tv')),
+    '"同域名降尺寸"排在"换域名"之前',
+    chain.join(' | '),
+  )
+  check(RESIZE_STEPS.join(',') === '800,400', `尺寸档位 → ${RESIZE_STEPS.join(',')}`)
+  check(stripResize(lain.replace('/pic/cover/', '/r/400/pic/cover/')) === lain, 'stripResize 剥掉尺寸前缀')
+  check(withResize(anibt, 400) === anibt.replace('/pic/cover/', '/r/400/pic/cover/'), 'withResize 套上尺寸前缀')
+  check(withResize(withResize(anibt, 800), 400) === withResize(anibt, 400), '重复套尺寸不会叠成 /r/400//r/800/')
+  check(bgmCandidates(lain).length === chain.length, 'lain 与 anibt 的候选条数一致（两个域名互为备份）')
   check(
     rewriteBgmHost(lain, 'https://lain.bgm.tv') === lain &&
       preferredBgmImage('https://lain.bgm.tv/r/400/pic/cover/l/c9/f0/8_x.jpg').includes('/r/400/'),
@@ -223,10 +254,14 @@ try {
   {
     const { posterUrlOf, posterFallbacksOf } = await import('./../src/lib/format.js')
     const row = { id: '9001', bgm_id: '376008', poster_src: anibt }
-    check(posterUrlOf(row) === anibt, '卡片主图保留库里那条（不武断换域名：哪个能通因网络而异）')
     check(
-      posterFallbacksOf(row).includes(lain) && posterFallbacksOf(row).at(-1) === '/api/img/anime/9001',
-      `降级链：另一个 BGM 图床 → 后端代理 → ${posterFallbacksOf(row).join(' , ')}`,
+      posterUrlOf(row).includes('/r/800/'),
+      `封原图的域名：卡片主图直接给缩略图（不吃一次 403）→ ${posterUrlOf(row)}`,
+    )
+    check(
+      posterFallbacksOf(row).at(-1) === '/api/img/anime/9001' &&
+        posterFallbacksOf(row).some((u) => u.includes('lain.bgm.tv')),
+      `降级链兜住其它域名与后端代理 → ${posterFallbacksOf(row).join(' , ')}`,
     )
   }
 
@@ -292,6 +327,44 @@ try {
   check(dead2.status === 302, `所有源都取不到 → 302 交给浏览器（不 500）→ HTTP ${dead2.status}`)
   check(String(dead2.headers.get('location') || '').includes('/images/gone.jpg'), '重定向到原始图源地址')
 
+  /* ── 5a. 原图 403、缩略图 200（anibt 的真实行为）→ 换尺寸成功 ────────── */
+  {
+    const cdnBase = `http://127.0.0.1:${cdnPort}`
+    const cdnSrc = `${cdnBase}/pic/cover/l/ab/cd/376008_JUtHw.jpg`
+    /* 把「BGM 图床」指到本地这个假 CDN（服务进程走设置接口） */
+    await api('PUT', '/api/settings', { values: { 'image.bgmHosts': cdnBase } })
+
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(DB_FILE)
+    db.prepare(
+      `INSERT INTO anime (id, mikan_id, bgm_id, title_mikan, poster_src, year, season, weekday, updated_at)
+       VALUES (7004, '6004', NULL, '原图被封测试番', ?, 2026, '秋', 4, ?)`,
+    ).run(cdnSrc, Date.now())
+    db.close()
+
+    imageHits.length = 0
+    const res = await fetch(`${base}/api/img/anime/7004`)
+    const buf = Buffer.from(await res.arrayBuffer())
+    check(res.status === 200 && buf[0] === 0xff, `原图 403 → 自动降尺寸成功 → HTTP ${res.status} ${(buf.length / 1024).toFixed(0)}KB`)
+    check(
+      imageHits.some((h) => /^\/r\/\d+\//.test(h.path)),
+      '确实打到了 /r/<n>/ 缩略路径',
+      imageHits.map((h) => h.path).join(' , '),
+    )
+
+    const { DatabaseSync: DB2 } = await import('node:sqlite')
+    const db2 = new DB2(DB_FILE)
+    const healed = db2.prepare('SELECT poster_src FROM anime WHERE id = 7004').get()
+    db2.close()
+    check(
+      /\/r\/(800|400)\//.test(String(healed?.poster_src)),
+      `库里自愈成缩略地址（下次直接用）→ ${healed?.poster_src}`,
+    )
+
+    /* 还原，别影响后面的用例 */
+    await api('PUT', '/api/settings', { values: { 'image.bgmHosts': '' } })
+  }
+
   /* ── 5b. 200 + 1×1 占位图 = 坏源（不能存进缓存，也不能发给浏览器）──── */
   {
     const { DatabaseSync } = await import('node:sqlite')
@@ -329,6 +402,7 @@ try {
   await new Promise((r) => child.once('exit', r))
   await new Promise((r) => dead.close(r))
   await new Promise((r) => alive.close(r))
+  await new Promise((r) => cdn.close(r))
   clean()
 }
 

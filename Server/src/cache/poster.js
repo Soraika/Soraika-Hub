@@ -24,7 +24,7 @@ import { setPosterSource } from './../db/anime.js'
 import { subjectsByFold } from './../db/subject.js'
 import { foldTitle } from './../domain/titles.js'
 import { isPlaceholderImage } from './../lib/image-size.js'
-import { candidateSources, staticCandidates } from './poster-sources.js'
+import { bgmCandidates, candidateSources, staticCandidates } from './poster-sources.js'
 import { fail } from './../lib/errors.js'
 import { request } from './../lib/http-client.js'
 import { logger } from './../lib/logger.js'
@@ -234,17 +234,22 @@ export async function downloadAndSaveAny(id, row, { log = logger, timeoutMs = 60
     }
   }
 
-  /* ② Bangumi 封面（前面全挂才用；这时它通常早就拿回来了，几乎不用等） */
+  /* ② Bangumi 封面（前面全挂才用；这时它通常早就拿回来了，几乎不用等）。
+     **走整条 bgmCandidates 而不是只试一条**：anibt 这个 CDN 只封原图路径，
+     同一张图的 /r/800/ 是好的 —— 只试原图就会白白判定"没图"。 */
   const bgmSrc = await bgmPromise
-  if (bgmSrc && !isBroken(bgmSrc)) {
-    try {
-      return await attempt(bgmSrc, timeoutMs)
-    } catch (err) {
-      markBroken(bgmSrc)
-      tried.push(`${bgmSrc} (${String(err?.message || err).slice(0, 60)})`)
+  for (const src of bgmSrc ? bgmCandidates(bgmSrc) : []) {
+    if (tried.some((t) => t.startsWith(src))) continue
+    if (isBroken(src)) {
+      tried.push(`${src} (跳过:刚失败过)`)
+      continue
     }
-  } else if (bgmSrc) {
-    tried.push(`${bgmSrc} (跳过:刚失败过)`)
+    try {
+      return await attempt(src, timeoutMs)
+    } catch (err) {
+      markBroken(src)
+      tried.push(`${src} (${String(err?.message || err).slice(0, 60)})`)
+    }
   }
 
   return null

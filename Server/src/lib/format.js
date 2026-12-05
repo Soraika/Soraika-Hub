@@ -79,7 +79,7 @@ const TAG_BLOCKLIST = new Set([
  * 返回可能是空数组（整部作品只有平台类标签）—— 要不要兜底由调用方决定：
  *   卡片：空就退化成「N 人在看」；面板：空才退回原始标签（标签区空着更没信息）。
  */
-import { staticCandidates as staticPosterCandidates } from './../cache/poster-sources.js'
+import { bgmCandidates, isBgmImage, staticCandidates as staticPosterCandidates } from './../cache/poster-sources.js'
 
 export function themeTags(tags, limit = 8) {
   return (tags || [])
@@ -148,10 +148,12 @@ export const posterFallbacksOf = (row) => {
 export const posterUrlOf = (row) => {
   if (!row?.id) return ''
   if (row.poster_path) return `/api/img/anime/${row.id}`
-  /* 原样给（不换域名）：库里可能是 `bgmimg.anibt.net` 这种**在本网络 403** 的地址，
-     但它在别的网络是好的 —— 换不换、换成哪个，交给 `posterFallbacks` 让浏览器逐条试，
-     比在这里武断地改掉更稳（见 cache/poster-sources.js 的注释）。 */
-  if (row.poster_src) return row.poster_src
+  /* 不换域名（换了可能更糟），但**按图床的已知行为挑一条**：
+     · `bgmimg.anibt.net` 这类已知封原图的域名 → 直接给 /r/800/（一次请求就中，
+       否则浏览器每张图都要先吃一个 403）
+     · 其它（含 Mikan、lain）→ 原样给，让 posterFallbacks 兜底
+     见 cache/poster-sources.js 的 ORIGINAL_BLOCKED_HOSTS。 */
+  if (row.poster_src) return isBgmImage(row.poster_src) ? bgmCandidates(row.poster_src)[0] : row.poster_src
   return row.bgm_id ? `/api/img/anime/${row.id}` : ''
 }
 
