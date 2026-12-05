@@ -36,7 +36,10 @@ import { getDumpJobState, startDumpUpdate } from './dump-job.js'
 import { countAll } from './../db/anime.js'
 import { getMapScanState, startSeasonEnum, startSweep } from './map-scan.js'
 import { fillSeriesFor } from './series.js'
+import { startSubscriptionCheck } from './subscription.js'
+import { countEnabledSubscriptions } from './../db/subscription.js'
 import { renameAllDownloads } from './../api/pages/downloads.js'
+import { normalizeCategories } from './category.js'
 
 /** 运行状态（模块内私有：外部只能通过 getWorkerState() 拿快照，避免被随手改） */
 const workerState = {
@@ -91,6 +94,11 @@ let dumpFailStreak = 0
 /** 自动重命名队列的间隔（60 秒一次；每次最多 10 条） */
 const RENAME_EVERY_MS = 60_000
 let lastRenameAt = 0
+/** 分类整理不用那么勤：种子下完是分钟级的事，10 分钟扫一次足够 */
+const CATEGORY_EVERY_MS = 10 * 60_000
+let lastCategoryAt = 0
+/** 订阅轮询上次开跑的时间：间隔走设置项 subscription.intervalMs（默认 30 分钟） */
+let lastSubscriptionAt = 0
 /** 循环的 promise（优雅停机时等它退出） */
 let loopDone = null
 /** 唤醒正在休眠的循环：停机时不用干等一个 idleMs */
@@ -163,6 +171,9 @@ export function startWorker({ log = logger } = {}) {
   stopped = false
   workerState.running = true
   workerState.startedAt = Date.now()
+  /* 订阅轮询从「现在」起算：启动瞬间就打一轮 Mikan 既让人意外，
+     也会让「刚重启」变成一次上游突刺。到点后由 maybeCheckSubscriptions 触发。 */
+  lastSubscriptionAt = Date.now()
   // 上次崩在中间的行（series_checked_at = -1 哨兵）放回队列，否则它们会一直卡在"处理中"
   const released = resetStaleSeriesClaims()
   workerState.series.pending = countSeriesPending()
@@ -276,6 +287,29 @@ function maybeUpdateDump(log) {
   })()
 }
 
+/**
+ * 订阅轮询（发射后不管，不阻塞主循环）
+ * ---------------------------------------------------------------------------
+ * 三条退出条件，缺一不可：
+ *   · **没有启用的订阅** → 直接返回。空库上这是常态，也是验收脚本能跑在干净库上的前提
+ *     （否则每轮都会真去打一次 Mikan，「离线验收」就变成联网测试了）
+ *   · 已经有一轮在跑 → 不叠（startSubscriptionCheck 自己也是单例，这里省一次判断）
+ *   · 没到间隔 → 不跑
+ * 状态（running / 这一轮加了几集）在 jobs/subscription.js 的单例里，
+ * 订阅页与 /api/subscriptions 读到的是同一份，不需要再往 workerState 抄一遍。
+ */
+function maybeCheckSubscriptions(log) {
+  if (!countEnabledSubscriptions()) return
+  if (Date.now() - lastSubscriptionAt < (Number(config.subscription?.intervalMs) || 30 * 60 * 1000)) return
+  const job = startSubscriptionCheck({ trigger: 'auto', log })
+  if (!job.started) return
+  lastSubscriptionAt = Date.now()
+  void job.done?.then(
+    (res) => log.info({ checked: res?.checked, added: res?.added, failed: res?.failed }, 'worker.subscription done'),
+    (err) => log.warn({ err: err?.message }, 'worker.subscription fail'),
+  )
+}
+
 async function loop(log) {
   while (!stopped) {
     let worked = false
@@ -298,6 +332,9 @@ async function loop(log) {
 
     // ── 离线 dump 的每日检查（异步：下载/导入不挡其它队列）──────────────
     maybeUpdateDump(log)
+
+    // ── 订阅轮询（同样异步：检查一条订阅可能要拉一次 Mikan，不能卡住补齐队列）──
+    maybeCheckSubscriptions(log)
 
     // ── 触发②：今年的番剧每日更新（整份档案重刷）─────────────────────────
     // 三个触发**每轮各推进一条**：若改成「先清空补齐队列再处理每日更新」，
@@ -395,6 +432,21 @@ async function loop(log) {
       } catch (err) {
         workerState.rename.lastError = err?.message || String(err)
         log.warn({ err: err?.message }, 'worker.rename fail')
+      }
+    }
+
+    // ── 分类整理：下完的从「连载中」挪到「已完成」（10 分钟一次）────────────
+    // 只动本程序建的分类；别人的分类一律不碰（见 jobs/category.js 的注释）。
+    if (config.qb?.autoRename && Date.now() - lastCategoryAt >= CATEGORY_EVERY_MS) {
+      lastCategoryAt = Date.now()
+      try {
+        const moved = await normalizeCategories({ log, limit: 20 })
+        if (moved.moved) {
+          log.info({ moved: moved.moved, failed: moved.failed }, 'worker.category done')
+          worked = true
+        }
+      } catch (err) {
+        log.warn({ err: err?.message }, 'worker.category fail')
       }
     }
 

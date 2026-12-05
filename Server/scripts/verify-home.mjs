@@ -139,11 +139,17 @@ try {
   }
   const direct = cards.find((c) => /^https?:\/\//.test(c.poster || ''))
   if (direct) {
-    const res = await fetch(direct.poster, { redirect: 'follow' })
-    check(
-      res.ok && /^image\//.test(res.headers.get('content-type') || ''),
-      `出图（图源直链）${String(direct.poster).slice(0, 56)}… → ${res.status} ${res.headers.get('content-type')}`,
-    )
+    /* 直链是**上游图床**，能不能连上取决于验收机器的网络 —— 这一条不该让整套红。
+       连不上就打一行说明（与 verify-downloads 的「qB 配了但连不上」同一处理）。 */
+    try {
+      const res = await fetch(direct.poster, { redirect: 'follow', signal: AbortSignal.timeout(15000) })
+      check(
+        res.ok && /^image\//.test(res.headers.get('content-type') || ''),
+        `出图（图源直链）${String(direct.poster).slice(0, 56)}… → ${res.status} ${res.headers.get('content-type')}`,
+      )
+    } catch (err) {
+      console.log(`  └ 图床连不上（本机网络问题，不算红）：${String(direct.poster).slice(0, 56)}… → ${err?.message || err}`)
+    }
   }
 
   /* ── 图片缓存：命名要跨库稳定、回源要校验内容 ──────────────────────────

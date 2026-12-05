@@ -53,12 +53,14 @@ import HomePage from '@/pages/HomePage.vue'
 import DiscoverPage from '@/pages/DiscoverPage.vue'
 import SearchPage from '@/pages/SearchPage.vue'
 import DownloadsPage from '@/pages/DownloadsPage.vue'
+import SubscriptionsPage from '@/pages/SubscriptionsPage.vue'
 import SettingsPage from '@/pages/SettingsPage.vue'
 import StateBlock from '@/components/ui/StateBlock.vue'
 import { useSchedule } from '@/composables/useSchedule'
 import { useSearch } from '@/composables/useSearch'
 import { useAnimeDetail } from '@/composables/useAnimeDetail'
 import { useDownloads } from '@/composables/useDownloads'
+import { useSubscriptions } from '@/composables/useSubscriptions'
 import { fetchQbStatus } from '@/api/downloads'
 import { currentSeason } from '@/utils/season'
 
@@ -71,6 +73,7 @@ const PAGES = {
   home: { component: HomePage },
   discover: { component: DiscoverPage },
   search: { component: SearchPage },
+  subscriptions: { component: SubscriptionsPage },
   downloads: { component: DownloadsPage },
   settings: { component: SettingsPage },
 }
@@ -87,6 +90,9 @@ const schedule = useSchedule()
 // ── 下载页数据（qB 里有什么：卡片墙 + 逐部明细） ──────────────────────────
 // 放在上面的 watch 之前：那个 watch 的首次触发在挂载后，但提前声明读起来更顺
 const downloads = useDownloads()
+
+// ── 订阅页数据（订阅列表 + 手动检查的轮询状态） ────────────────────────────
+const subscriptions = useSubscriptions()
 
 // ── 详情面板（全站共用一份状态）──────────────────────────────────────────
 // 解构出来是为了模板里能直接写 panelVisible / animeDetail（顶层 ref 自动解包）
@@ -120,6 +126,13 @@ watch(activeNav, (nav) => {
     downloads.startAutoRefresh()
   } else {
     downloads.stopAutoRefresh()
+  }
+  // 订阅页同理：进来才拉列表；切走立刻停轮询（检查任务在后端继续跑，页面不必盯着）
+  if (nav === 'subscriptions') {
+    // 每次进页面都重取一次：后台任务可能在别的页面里跑完了一批，缓存不一定新
+    subscriptions.refresh()
+  } else {
+    subscriptions.stopPolling()
   }
 })
 
@@ -265,6 +278,24 @@ const pageProps = computed(() => {
         panelSource.value = 'mikan'
         onOpenAnime(item.id)
       },
+    }
+  }
+
+  if (activeNav.value === 'subscriptions') {
+    return {
+      data: subscriptions.data.value,
+      uiState: subscriptions.uiState.value,
+      errorText: subscriptions.error.value?.message || '',
+      actionError: subscriptions.actionError.value,
+      checking: subscriptions.checking.value,
+      running: subscriptions.running.value,
+      // 「每 X 分钟自动检查」只是说明文字：间隔配置在设置页
+      intervalMinutes: 30,
+      // 不传 id = 全部检查；传 id = 只查这一条
+      onCheck: (id) => subscriptions.check(id),
+      onToggle: ({ id, patch }) => subscriptions.toggle(id, patch),
+      onDelete: (id) => subscriptions.remove(id),
+      onRefresh: () => subscriptions.refresh(),
     }
   }
 

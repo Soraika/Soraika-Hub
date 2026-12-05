@@ -27,6 +27,33 @@ import { config } from '../config.js'
  */
 export const DEFAULT_MIKAN_MIRRORS = ['https://mikanime.tv', 'https://mikanani.me', 'https://mikanani.kas.pub']
 
+/**
+ * Bangumi 图床（**也是多域名**）
+ * ---------------------------------------------------------------------------
+ * 实测踩到的：`api.bgm.tv` 返回的 `images.large` 有时是 `lain.bgm.tv`、
+ * 有时是 `bgmimg.anibt.net`（官方换过 CDN）。前者从某些网络**连不上**，
+ * 后者从另一些网络**直接 403** —— 用户在群里贴的那条就是 403 的那个域名。
+ * 所以「Bangumi 的图」同样要当多域名处理：路径一样，只换 host。
+ */
+export const DEFAULT_BGM_IMAGE_HOSTS = ['https://lain.bgm.tv', 'https://bgmimg.anibt.net']
+
+/** 当前生效的 BGM 图床列表（设置 → 缓存与图片 → BGM 图床；空则用内置两条） */
+export function bgmImageHosts() {
+  const raw = [
+    ...(Array.isArray(config.image?.bgmHosts) ? config.image.bgmHosts : []),
+    ...DEFAULT_BGM_IMAGE_HOSTS,
+  ]
+  const seen = new Set()
+  const out = []
+  for (const item of raw) {
+    const host = normalizeHost(item)
+    if (!host || seen.has(host)) continue
+    seen.add(host)
+    out.push(String(item).replace(/\/+$/, ''))
+  }
+  return out
+}
+
 /** 归一化域名：去协议差异（http/https 都算同一个镜像）、去结尾斜杠、小写 */
 const normalizeHost = (base) => {
   try {
@@ -105,12 +132,23 @@ export function rewriteToMirror(url, mirrorBase) {
 export function staticCandidates(row) {
   const primary = row?.poster_src ? String(row.poster_src) : ''
   const list = primary ? [primary] : []
-  if (primary && isMikanImage(primary)) {
-    /* 换域名时跳过**它自己**（同一 host 换过去还是同一条地址，纯浪费一次请求） */
+  if (!primary) return list
+
+  /* 换 host 重试分两套：Mikan 图床换 mikan 镜像，Bangumi 图床换 bgm 图床。
+     两边**互不相干** —— 把 mikan 的路径拼到 lain.bgm.tv 上不会有人认，
+     反过来也一样（这是"多源"最容易写错的地方）。 */
+  if (isMikanImage(primary)) {
     const selfHost = normalizeHost(primary)
     for (const mirror of mikanMirrors()) {
       if (normalizeHost(mirror) === selfHost) continue
       const url = rewriteToMirror(primary, mirror)
+      if (url && !list.includes(url)) list.push(url)
+    }
+  } else if (isBgmImage(primary)) {
+    const selfHost = normalizeHost(primary)
+    for (const host of bgmImageHosts()) {
+      if (normalizeHost(host) === selfHost) continue
+      const url = rewriteBgmHost(primary, host)
       if (url && !list.includes(url)) list.push(url)
     }
   }
@@ -135,4 +173,44 @@ export async function candidateSources(row, { resolveBgm } = {}) {
     }
   }
   return list
+}
+
+/* ── Bangumi 图床：换 host 重试 ──────────────────────────────────────────── */
+
+/**
+ * 这条地址是不是 Bangumi 图床上的图
+ * 判据：host 是 `*.bgm.tv`（lain.bgm.tv / bgmimg.anibt.net 不是 bgm.tv 子域，
+ * 所以再认一次"是不是在配置的 BGM 图床表里"）+ 路径在 `/pic/cover/` 下。
+ */
+export function isBgmImage(url) {
+  try {
+    const { host, hostname, pathname } = new URL(String(url))
+    if (!/\/pic\/cover\//i.test(pathname)) return false
+    if (/(^|\.)bgm\.tv$/i.test(hostname)) return true
+    return bgmImageHosts().some((base) => normalizeHost(base) === host.toLowerCase())
+  } catch {
+    return false
+  }
+}
+
+/** 把 Bangumi 图床地址换到另一个图床域（**路径原样**，包括 `/r/400/` 那种缩放前缀） */
+export const rewriteBgmHost = rewriteToMirror
+
+/**
+ * 把 Bangumi 图床地址换到**首选域名**（诊断/排错用，**不**用在读路径上）
+ * ---------------------------------------------------------------------------
+ * 一开始想用它「读的时候顺手换掉库里的 403 域名」，后来否了：
+ * 首选域名在**某些网络**上反而连不通（`lain.bgm.tv` 就会超时），
+ * 一律换过去等于让所有图都先等一次 6 秒超时。
+ *
+ * 正确的做法是**保留原地址、把其它域名放进候选链**（见 `staticCandidates`）：
+ * 原域名 200-空/403 时浏览器 `onerror` 立刻换下一条，比"全局改域名"稳。
+ * @param {string} url
+ * @returns {string} 不是 BGM 图床地址就原样返回
+ */
+export function preferredBgmImage(url) {
+  if (!url || !isBgmImage(url)) return url
+  const preferred = bgmImageHosts()[0]
+  const rewritten = preferred ? rewriteBgmHost(url, preferred) : null
+  return rewritten || url
 }

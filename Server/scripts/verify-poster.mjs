@@ -20,7 +20,8 @@ import { existsSync, rmSync, readdirSync } from 'node:fs'
 
 const PORT = Number(process.env.VERIFY_POSTER_PORT || 3308)
 const base = `http://127.0.0.1:${PORT}`
-const DB_FILE = 'data/tmp-verify-poster.db'
+/* 库文件名带 pid：并发跑两份（或上一份还没退干净）时不会互相锁住 */
+const DB_FILE = `data/tmp-verify-poster-${process.pid}.db`
 /* 落盘目录是 import 时从配置算出来的常量（image.dir 标了 restart），测试改不了它 ——
    所以改成「跑前快照 → 跑后只删这次新建的文件」，不污染真实缓存，也不删别人的 */
 const IMG_DIR = 'data/img'
@@ -37,7 +38,16 @@ const imgBefore = imgSnapshot()
 const clean = () => {
   for (const suffix of ['', '-wal', '-shm']) {
     const file = `${DB_FILE}${suffix}`
-    if (existsSync(file)) rmSync(file, { force: true })
+    if (!existsSync(file)) continue
+    for (let i = 0; i < 5; i++) {
+      try {
+        rmSync(file, { force: true })
+        break
+      } catch {
+        /* Windows 上刚关掉的句柄可能还占着几百毫秒 */
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120)
+      }
+    }
   }
   /* 只删这一轮新写进来的图（按文件名比对，绝不整目录删） */
   if (existsSync(IMG_DIR)) {
@@ -49,14 +59,27 @@ const clean = () => {
 }
 clean()
 
-/* 一张最小的「合法」JPEG（magic bytes 正确、体积够 MIN_BYTES）——嗅探只看头几个字节 */
-const FAKE_JPG = Buffer.concat([
-  Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]),
-  Buffer.alloc(1200, 0x20),
-  Buffer.from([0xff, 0xd9]),
-])
+/* ── 造假图的素材 ──────────────────────────────────────────────────────── */
 
-/** 假图床：路径里带 `gone` 的 404，其它一律 200 + 假 JPEG；记录被请求的 host/path */
+/** 造一张带真实尺寸头的 JPEG（只看 SOF0，不用真像素） */
+const makeJpeg = (width, height) => {
+  const sof = Buffer.alloc(19)
+  sof.writeUInt16BE(0xffc0, 0)
+  sof.writeUInt16BE(17, 2) // 段长
+  sof[4] = 8 // 精度
+  sof.writeUInt16BE(height, 5)
+  sof.writeUInt16BE(width, 7)
+  sof[9] = 3 // 分量数
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), sof, Buffer.alloc(1200, 0x20), Buffer.from([0xff, 0xd9])])
+}
+
+/** 一张「真海报」：300×400，嗅探与尺寸判定都能过 */
+const FAKE_JPG = makeJpeg(300, 400)
+
+/** 标准 1×1 透明 GIF（图床「这张图没了」时最常回的就是它） */
+const ONE_BY_ONE_GIF = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64')
+
+/** 假图床：`gone`/`missing` → 404；`placeholder` → 200 + 1×1 GIF；其它 → 200 + 真 JPEG */
 const imageHits = []
 /** dead 永远 404（相当于 mikanani.me：域名活着但图没了）；alive 正常发图（相当于镜像） */
 const mkImageHost = (name, { alwaysFail = false } = {}) =>
@@ -66,8 +89,13 @@ const mkImageHost = (name, { alwaysFail = false } = {}) =>
       res.statusCode = 404
       return res.end('not found')
     }
+    /* 200 + 占位图：链接有效、请求成功、magic bytes 合法 —— 就是"没有图像"那种 */
+    if (/placeholder/i.test(req.url)) {
+      res.setHeader('Content-Type', 'image/gif')
+      return res.end(ONE_BY_ONE_GIF)
+    }
     res.setHeader('Content-Type', 'image/jpeg')
-    res.end(FAKE_JPG)
+    res.end(/portrait/i.test(req.url) ? makeJpeg(300, 400) : FAKE_JPG)
   })
 
 const dead = mkImageHost('dead', { alwaysFail: true })
@@ -116,6 +144,16 @@ const api = async (method, path, body) => {
 
 try {
   await waitReady()
+  /* 端口上跑的必须是我们刚起的这个实例：上一轮没收干净的旧进程会占着同一个端口，
+     于是后面的断言全落在**旧的库**上（表现就是 "no such table" / 数据对不上）。 */
+  {
+    const health = (await api('GET', '/api/health')).body?.data
+    const norm = (x) => String(x || '').replace(/\\/g, '/')
+    const using = norm(health?.db)
+    if (!using.endsWith(norm(DB_FILE))) {
+      throw new Error(`端口 ${PORT} 上跑的不是本轮的实例（它用的是 ${using}）；先关掉它，或改 VERIFY_POSTER_PORT`)
+    }
+  }
 
   /* ── 1. 纯函数：镜像改写只换 host，路径原样 ─────────────────────────── */
   const { staticCandidates, isMikanImage, rewriteToMirror, mikanMirrors, candidateSources } =
@@ -151,6 +189,46 @@ try {
   check(withBgm[0] === src && withBgm.includes(`${aliveBase}/images/bangumi/202112/18ca807f.jpg`), '候选链 = 库里那条 → 镜像 → Bangumi')
   const noBgm = await candidateSources({ poster_src: src, bgm_id: null }, { resolveBgm: async () => 'https://lain.bgm.tv/x.jpg' })
   check(!noBgm.some((u) => u.includes('lain.bgm.tv')), '没有 bgm_id 就不去问 Bangumi（不瞎花请求）')
+
+  /* ── 1b. 尺寸解析与占位图（「链接有效但没图像」的真凶）───────────────── */
+  const { imageSizeOf, isPlaceholderImage } = await import('./../src/lib/image-size.js')
+  check(
+    imageSizeOf(makeJpeg(300, 400))?.width === 300 && imageSizeOf(makeJpeg(300, 400))?.height === 400,
+    'JPEG 能读出真实宽高（SOF0）',
+  )
+  const png1x1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  )
+  check(imageSizeOf(png1x1)?.width === 1 && imageSizeOf(png1x1)?.height === 1, 'PNG 能读出宽高（IHDR）')
+  check(imageSizeOf(ONE_BY_ONE_GIF)?.width === 1, 'GIF 能读出宽高')
+  check(imageSizeOf(Buffer.from('<html>403</html>')) === null, '不是图片 → 返回 null（不当成坏图）')
+  check(isPlaceholderImage(png1x1) && isPlaceholderImage(ONE_BY_ONE_GIF), '1×1 的占位图被认出来')
+  check(!isPlaceholderImage(makeJpeg(300, 400)), '300×400 的正常海报不当占位图')
+  check(!isPlaceholderImage(Buffer.from('not-an-image-at-all')), '认不出尺寸时**不**误杀')
+
+  /* ── 1c. Bangumi 图床也是多域名（anibt 那条实测 403）──────────────────── */
+  const { isBgmImage, preferredBgmImage, bgmImageHosts, rewriteBgmHost } = await import('./../src/cache/poster-sources.js')
+  const anibt = 'https://bgmimg.anibt.net/pic/cover/l/fb/59/376008_JUtHw.jpg'
+  const lain = 'https://lain.bgm.tv/pic/cover/l/fb/59/376008_JUtHw.jpg'
+  check(isBgmImage(anibt) && isBgmImage(lain), '认得 Bangumi 图床（anibt 与 lain 都算）')
+  check(!isBgmImage('https://example.com/pic/cover/l/x.jpg'), '非 bgm 图床不误认')
+  check(bgmImageHosts().length >= 2, `BGM 图床表 ${bgmImageHosts().length} 条`)
+  check(preferredBgmImage(anibt) === lain, `能算出"另一个图床"上的同一张图 → ${preferredBgmImage(anibt)}`)
+  check(
+    rewriteBgmHost(lain, 'https://lain.bgm.tv') === lain &&
+      preferredBgmImage('https://lain.bgm.tv/r/400/pic/cover/l/c9/f0/8_x.jpg').includes('/r/400/'),
+    '换域名保留缩放前缀（/r/400/ 不能丢）',
+  )
+  {
+    const { posterUrlOf, posterFallbacksOf } = await import('./../src/lib/format.js')
+    const row = { id: '9001', bgm_id: '376008', poster_src: anibt }
+    check(posterUrlOf(row) === anibt, '卡片主图保留库里那条（不武断换域名：哪个能通因网络而异）')
+    check(
+      posterFallbacksOf(row).includes(lain) && posterFallbacksOf(row).at(-1) === '/api/img/anime/9001',
+      `降级链：另一个 BGM 图床 → 后端代理 → ${posterFallbacksOf(row).join(' , ')}`,
+    )
+  }
 
   /* ── 2. 播种：一条首页排期 + 两个图源（一个死、一个活）────────────────── */
   const { DatabaseSync } = await import('node:sqlite')
@@ -213,6 +291,23 @@ try {
   const dead2 = await fetch(`${base}/api/img/anime/7002`, { redirect: 'manual' })
   check(dead2.status === 302, `所有源都取不到 → 302 交给浏览器（不 500）→ HTTP ${dead2.status}`)
   check(String(dead2.headers.get('location') || '').includes('/images/gone.jpg'), '重定向到原始图源地址')
+
+  /* ── 5b. 200 + 1×1 占位图 = 坏源（不能存进缓存，也不能发给浏览器）──── */
+  {
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(DB_FILE)
+    db.prepare(
+      `INSERT INTO anime (id, mikan_id, bgm_id, title_mikan, poster_src, year, season, weekday, updated_at)
+       VALUES (7003, '6003', NULL, '占位图测试番', ?, 2026, '秋', 3, ?)`,
+    ).run(`${deadBase}/images/placeholder.jpg`, Date.now())
+    db.close()
+
+    const before = [...imgSnapshot()]
+    const res = await fetch(`${base}/api/img/anime/7003`, { redirect: 'manual' })
+    check(res.status === 302, `200 但是 1×1 占位图 → 判为坏源，退回 302 → HTTP ${res.status}`)
+    const added = [...imgSnapshot()].filter((n) => !before.includes(n))
+    check(added.length === 0, '占位图没有被写进缓存（否则它会永远命中，用户永远看不到图）')
+  }
 
   /* ── 6. 刚失败的地址不该每次都被重试 ──────────────────────────────── */
   imageHits.length = 0

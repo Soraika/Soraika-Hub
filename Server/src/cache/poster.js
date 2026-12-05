@@ -16,13 +16,14 @@
  *     **200 + HTML 或占位图**，`res.ok` 挡不住；不校验就等于把错误页当海报缓存下来。
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fetchSubject } from './../api/sources/bgm.js'
 import { config } from './../config.js'
 import { setPosterSource } from './../db/anime.js'
 import { subjectsByFold } from './../db/subject.js'
 import { foldTitle } from './../domain/titles.js'
+import { isPlaceholderImage } from './../lib/image-size.js'
 import { candidateSources, staticCandidates } from './poster-sources.js'
 import { fail } from './../lib/errors.js'
 import { request } from './../lib/http-client.js'
@@ -98,7 +99,23 @@ export function findCached(id, src) {
     const file = join(cacheDir, name)
     if (!existsSync(file)) continue
     const { size } = statSync(file)
-    if (size >= MIN_BYTES && size <= MAX_BYTES) return { file, name }
+    if (size >= MIN_BYTES && size <= MAX_BYTES) {
+      /* 小文件再验一次尺寸：以前存下来的占位图（1×1 GIF / 灰块）也在这类大小里，
+         不判的话它永远命中缓存，用户永远看不到图。只对 < 24KB 的做（读全文件不贵）。 */
+      if (size < 24 * 1024) {
+        try {
+          const buf = readFileSync(file)
+          if (isPlaceholderImage(buf)) {
+            unlinkSync(file)
+            logger.warn({ file, size }, 'img.cache 丢掉占位图')
+            continue
+          }
+        } catch {
+          /* 读不了就当它是好的，不要因为一次 IO 失败删图 */
+        }
+      }
+      return { file, name }
+    }
     try {
       unlinkSync(file)
       logger.warn({ file, size }, 'img.cache 丢掉坏文件')
@@ -153,6 +170,12 @@ export async function fetchPoster(id, src, { timeoutMs = 20000, retries = 2 } = 
         throw fail('UPSTREAM', `回源拿到的不是图片（${buf.length} 字节，可能是防盗链或图片已失效）`, { url: src })
       }
       if (buf.length > MAX_BYTES) throw fail('UPSTREAM', `回源的图片过大（${buf.length} 字节）`, { url: src })
+      /* 200 + 一张 1×1 的透明占位图 —— 图床对"这张图没了"最阴的回法：
+         magic bytes 合法、前端 onerror 不触发，用户看到的就是"链接有效但没图像"。
+         必须按尺寸判，判不出来的（AVIF 之类）当它是好图，不误杀。 */
+      if (isPlaceholderImage(buf)) {
+        throw fail('UPSTREAM', `回源的是一张占位图（${buf.length} 字节，尺寸过小）`, { url: src })
+      }
       return { buf, ext }
     })
     .finally(() => inflight.delete(key))
@@ -266,6 +289,8 @@ export async function bgmCoverUrl(row, { log = logger, ttlMs = BGM_COVER_TTL_MS 
     try {
       const subject = await fetchSubject(bgmId)
       const img = subject?.images || {}
+      /* 原样返回（不硬换成"首选域名"）：哪个域名能通因网络而异，
+         换域名交给候选链逐条试 —— 见 cache/poster-sources.js 的注释 */
       const url = img.large || img.common || img.medium || img.small || null
       if (url) bgmCoverCache.set(key, { at: Date.now(), url })
       return url

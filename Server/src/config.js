@@ -101,6 +101,12 @@ export const config = {
      * 空数组也能工作：`cache/poster-sources.js` 里还有一份内置兜底表 + 排期源地址。
      */
     mirrors: ['https://mikanime.tv', 'https://mikanani.me'],
+    /**
+     * Bangumi 图床域名（同样多域名：API 会给 `lain.bgm.tv` 或 `bgmimg.anibt.net`，
+     * 前者有些网络连不上、后者有些网络直接 403）
+     * 排第一的就是**归一化目标** —— 库里的旧地址读出来会换成它。
+     */
+    bgmHosts: ['https://lain.bgm.tv', 'https://bgmimg.anibt.net'],
   },
 
   /**
@@ -135,6 +141,21 @@ export const config = {
     fetchSubgroups: true,
   },
 
+  /**
+   * RSS 自动订阅（表结构见 db/schema.sql 的 subscription，轮询见 jobs/subscription.js）
+   * ---------------------------------------------------------------------------
+   * 三个旋钮都是「跑起来之后才需要调」的：
+   *  · intervalMs  多久跑一轮（默认 30 分钟：新番周更，查得再快也没东西）
+   *  · takeCount   mode='new' 时每次最多加几集（默认 3：一次灌几十个种子会挤爆 qB）
+   *  · batchLimit  单条订阅一轮的硬上限（防呆：模式填错成 all 时也不会一次加 200 个）
+   * 每条订阅之间的间隔固定 800~1200ms（Mikan 会限流），不做成配置项 —— 调小只会被 429。
+   */
+  subscription: {
+    intervalMs: 30 * 60 * 1000,
+    takeCount: 3,
+    batchLimit: 6,
+  },
+
   qb: {
     base: '',
     apiKey: '',
@@ -146,7 +167,13 @@ export const config = {
      * 老种子在 `/downloads/anime/{番名}/SE01` —— `splitSavePath` 对季目录新旧两种写法都认。
      */
     saveRoot: '/downloads/anime',
-    category: 'soraika-hub',
+    /**
+     * 分类**根**（不是完整分类名）：加种时落到 `{category}/连载中`（剧场版 → `{category}/剧场版`），
+     * worker 下完自动挪到 `{category}/已完成`。qB 的分类名带 `/` 会显示成二级目录，
+     * 所以在 qB 界面里看到的是一棵小树，而不是一排 id 标签。
+     * 沿用旧分类名 `soraika-hub` 的人手工改这一项即可（改成什么都不会丢已有的种子）。
+     */
+    category: '动画',
     /**
      * 自动重命名队列
      * -----------------------------------------------------------------------

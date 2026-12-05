@@ -27,6 +27,7 @@ export const SETTINGS_GROUPS = [
   { key: 'xunlei', label: '迅雷', hint: '飞牛 NAS 上的迅雷应用，下载走它（改名只能走 qB）' },
   { key: 'baidu', label: '百度网盘', hint: '离线与转存走它（磁力丢云端，再由网盘落回 NAS）' },
   { key: 'mcp', label: 'MCP', hint: '把动画库与下载控制交给 agent（Claude / Cursor / Hermes 都能接）' },
+  { key: 'subscription', label: '订阅', hint: '按 Mikan 的 RSS 自动追新，新集自动加种' },
 ]
 
 /**
@@ -123,14 +124,16 @@ export const SETTINGS_FIELDS = [
   /* 镜像域名：某张图在一条地址上 404 时换 host 再试（同一份图床的老域名/新域名）。
      放高级里是因为**不填也能用**（代码里还有内置兜底表 + 排期源地址）。 */
   { path: 'image.mirrors', env: 'IMAGE_MIRRORS', group: 'cache', section: '海报图片', label: '镜像域名', type: 'list', advanced: true, hint: '一行一个，某条地址 404 时换域名重试' },
+  { path: 'image.bgmHosts', env: 'IMAGE_BGM_HOSTS', group: 'cache', section: '海报图片', label: 'BGM 图床', type: 'list', advanced: true, hint: '第一条是首选，其余按顺序重试' },
 
   // ── 下载 ──
   { path: 'qb.base', env: 'QB_BASE_URL', group: 'qb', section: 'qBittorrent', label: '地址', type: 'url', placeholder: 'http://127.0.0.1:8080' },
   { path: 'qb.apiKey', env: 'QB_API_KEY', group: 'qb', section: 'qBittorrent', label: 'API Key', type: 'secret' },
   /* 归档：新下载落到 `{归档目录}/{番名}/Season 01`。这两个是「按自己环境调」的项，收进高级；
-     分类名沿用旧系统的 soraika-hub，这样新种子和盘上已有的 176 条在 qB 里还是同一堆。 */
+     分类只填**根名**（默认「动画」），代码会自动派生三个子分类：连载中 / 已完成 / 剧场版。
+     qB 的分类名带 `/` 会显示成二级目录，所以界面上是一棵小树，而不是一排 id 标签。 */
   { path: 'qb.saveRoot', env: 'QB_SAVE_ROOT', group: 'qb', section: '归档', label: '归档目录', type: 'text', advanced: true, hint: '下载落到这里，按番名建子目录' },
-  { path: 'qb.category', env: 'QB_CATEGORY', group: 'qb', section: '归档', label: '分类', type: 'text', advanced: true, hint: 'qBittorrent 里的分类名' },
+  { path: 'qb.category', env: 'QB_CATEGORY', group: 'qb', section: '归档', label: '分类根名', type: 'text', advanced: true, hint: '自动分：连载中 / 已完成 / 剧场版' },
   {
     path: 'qb.autoRename',
     env: 'QB_AUTO_RENAME',
@@ -170,6 +173,15 @@ export const SETTINGS_FIELDS = [
   { path: 'mcp.token', env: 'MCP_TOKEN', group: 'mcp', section: '服务', label: '访问令牌', type: 'secret', advanced: true, hint: '留空则首次启用时自动生成' },
   { path: 'mcp.maxResults', env: 'MCP_MAX_RESULTS', group: 'mcp', section: '服务', label: '单次返回上限', type: 'number', unit: '条', min: 1, max: 100, advanced: true, hint: '太大会塞满 agent 上下文' },
   { path: 'mcp.timeoutMs', env: 'MCP_TIMEOUT_MS', group: 'mcp', section: '服务', label: '请求超时', type: 'number', unit: 'ms', format: 'duration', min: 1000, advanced: true },
+
+  // ── 订阅（RSS 自动追新）──────────────────────────────────────────────────
+  /* 订阅本身（订哪部、哪个字幕组、模式）在订阅页里加，不是设置项；
+     这里只有「跑多勤」「一次加几条」这三个人人有份的旋钮。 */
+  /* 三项都进「微调参数」：都有合理默认值，不动也能用（CONVENTIONS §6 的判定标准）。
+     基础层只放「不填就跑不起来 / 必须按环境改」的项 —— 订阅页本身才是这个功能的入口。 */
+  { path: 'subscription.intervalMs', env: 'SUBSCRIPTION_INTERVAL_MS', group: 'subscription', section: '调度', label: '检查间隔', type: 'number', unit: 'ms', format: 'duration', min: 60 * 1000, advanced: true, hint: '默认 30 分钟一轮' },
+  { path: 'subscription.takeCount', env: 'SUBSCRIPTION_TAKE_COUNT', group: 'subscription', section: '加种', label: '每次最多加几集', type: 'number', unit: '集', min: 1, max: 30, advanced: true, hint: '只下新出的模式下每轮几条' },
+  { path: 'subscription.batchLimit', env: 'SUBSCRIPTION_BATCH_LIMIT', group: 'subscription', section: '加种', label: '单条订阅上限', type: 'number', unit: '条', min: 1, max: 50, advanced: true, hint: '首次全量排上也受它约束' },
 ]
 
 /**

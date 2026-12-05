@@ -20,11 +20,13 @@
  *   · STATE_TEXT 覆盖 v5 的 `downloading+stalled` 组合键
  */
 import { createServer } from 'node:http'
+import { normalizeCategories } from '../src/jobs/category.js'
 
 import { config } from '../src/config.js'
 import {
   clearQbCache,
   deleteTasks,
+  ensureCategory,
   listTasks,
   normTask,
   pauseTasks,
@@ -44,7 +46,7 @@ const check = (ok, msg, detail = '') => {
 /* ── 假 qB 服务 ──────────────────────────────────────────────────────────── */
 const requests = []
 /** 可拨的开关：模拟 qB 5.x 已经没有 /pause、以及「任务已经不在列表里」 */
-const flags = { pause404: false, resume404: false, delete404: false }
+const flags = { pause404: false, resume404: false, delete404: false, category409: false, oursCategory: false }
 
 const TORRENTS = [
   {
@@ -97,10 +99,26 @@ const server = createServer((req, res) => {
     }
 
     const path = url.pathname
-    if (path === '/api/v2/torrents/info') return send(200, TORRENTS)
+    if (path === '/api/v2/torrents/info') {
+      /* oursCategory：把「已下完」那条挂到 动画/连载中 上，测分类迁移；
+         顺便造一条别人手建分类的任务，验证我们**不碰**它 */
+      if (flags.oursCategory) {
+        return send(200, [
+          TORRENTS[0],
+          { ...TORRENTS[1], category: '动画/连载中' },
+          { ...TORRENTS[1], hash: 'CCCC0000DDDD1111EEEE2222FFFF333344445555', category: '手动分类' },
+        ])
+      }
+      return send(200, TORRENTS)
+    }
     if (path === '/api/v2/torrents/pause' && flags.pause404) return send(404, 'Not Found')
     if (path === '/api/v2/torrents/resume' && flags.resume404) return send(404, 'Not Found')
     if (path === '/api/v2/torrents/delete' && flags.delete404) return send(404, 'Not Found')
+    /* 分类列表 / 建分类：ensureCategory 先查列表（没有就建），已存在回 409 */
+    if (path === '/api/v2/torrents/categories') return send(200, {})
+    if (path === '/api/v2/torrents/createCategory') {
+      return send(flags.category409 ? 409 : 200, flags.category409 ? 'Conflict' : 'Ok.')
+    }
     // 其余写接口（pause/resume/stop/start/delete/setCategory/setLocation）都回 Ok.
     return send(200, 'Ok.')
   })
@@ -276,6 +294,44 @@ try {
   let locErr = ''
   try { await setLocation([SAMPLE_HASH_A], '  ') } catch (err) { locErr = `${err.code}|${err.message}` }
   check(locErr.startsWith('BAD_REQUEST'), '空目标路径 → BAD_REQUEST', locErr)
+
+  /* ── 11b. 建分类（两级分类 `动画/连载中` 在全新 qB 上并不存在）──────────
+     qB 对不存在的分类 setCategory 会静默失败，所以先 createCategory；
+     已存在回 409 也算成功（不重复报错）。 */
+  const created = await ensureCategory('动画/连载中')
+  check(created.ok, `ensureCategory 能建两级分类 → ${JSON.stringify(created)}`)
+  check(
+    lastTo('/api/v2/torrents/createCategory')?.params.category === '动画/连载中',
+    'createCategory 带的是完整两级名',
+    JSON.stringify(lastTo('/api/v2/torrents/createCategory')?.params),
+  )
+  flags.category409 = true
+  const again = await ensureCategory('动画/已完成')
+  flags.category409 = false
+  check(again.ok && again.existed, '分类已存在（409）当成功处理，不报错')
+
+  let emptyCat = ''
+  try { await ensureCategory('  ') } catch (err) { emptyCat = `${err.code}|${err.message}` }
+  check(emptyCat.startsWith('BAD_REQUEST'), '空分类名 → BAD_REQUEST', emptyCat)
+
+  /* ── 11c. 分类迁移：下完的从「连载中」挪到「已完成」，且不碰别人的分类 ── */
+  flags.oursCategory = true
+  const silentLog = { info() {}, warn() {}, debug() {}, error() {} }
+  const moved = await normalizeCategories({ log: silentLog, limit: 10 })
+  flags.oursCategory = false
+  check(moved.moved === 1, `只迁我们自己分类下的已完成任务 → moved=${moved.moved}`, JSON.stringify(moved))
+  const moveReq = lastTo('/api/v2/torrents/setCategory')
+  /* qB 回来的 hash 一律小写（fixture 里是大写），比较时统一小写 —— 断言写死大小写会假红 */
+  check(
+    moveReq?.params.category === '动画/已完成' &&
+      String(moveReq?.params.hashes || '').toLowerCase() === TORRENTS[1].hash.toLowerCase(),
+    '迁到「动画/已完成」且只带那一条 hash',
+    JSON.stringify(moveReq?.params),
+  )
+  check(
+    !requests.some((r) => r.path === '/api/v2/torrents/setCategory' && String(r.params.hashes || '').includes('CCCC0000')),
+    '别人手建的分类（手动分类）一条都没动',
+  )
 
   /* ── 12. STATE_TEXT 覆盖 v5 的组合键 ───────────────────────────────── */
   check('downloading+stalled' in STATE_TEXT, 'STATE_TEXT 覆盖 downloading+stalled')

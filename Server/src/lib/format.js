@@ -134,8 +134,9 @@ export const absoluteUrl = (base, path) =>
  */
 export const posterFallbacksOf = (row) => {
   if (!row?.id) return []
-  const primary = row.poster_path ? `/api/img/anime/${row.id}` : row.poster_src || ''
+  const primary = row.poster_path ? `/api/img/anime/${row.id}` : posterUrlOf(row)
   const list = []
+  /* 候选链自己会按图床类型分派（Mikan → mikan 镜像 / Bangumi → bgm 图床） */
   for (const url of staticPosterCandidates({ poster_src: row.poster_src })) {
     if (url && url !== primary && !list.includes(url)) list.push(url)
   }
@@ -147,6 +148,9 @@ export const posterFallbacksOf = (row) => {
 export const posterUrlOf = (row) => {
   if (!row?.id) return ''
   if (row.poster_path) return `/api/img/anime/${row.id}`
+  /* 原样给（不换域名）：库里可能是 `bgmimg.anibt.net` 这种**在本网络 403** 的地址，
+     但它在别的网络是好的 —— 换不换、换成哪个，交给 `posterFallbacks` 让浏览器逐条试，
+     比在这里武断地改掉更稳（见 cache/poster-sources.js 的注释）。 */
   if (row.poster_src) return row.poster_src
   return row.bgm_id ? `/api/img/anime/${row.id}` : ''
 }

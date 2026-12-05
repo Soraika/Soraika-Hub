@@ -46,6 +46,8 @@ const P = {
   delete: '/api/v2/torrents/delete',
   setCategory: '/api/v2/torrents/setCategory',
   setLocation: '/api/v2/torrents/setLocation',
+  createCategory: '/api/v2/torrents/createCategory',
+  categories: '/api/v2/torrents/categories',
 }
 
 /**
@@ -344,4 +346,28 @@ export async function setLocation(hashes = [], location = '') {
 export function clearQbCache() {
   /* 无缓存可清：listTasks 每次都读上游 */
   return 0
+}
+
+/**
+ * 建分类（幂等：已存在时 qB 回 409，当成功处理）
+ * ---------------------------------------------------------------------------
+ * 为什么要建：qB 的 `setCategory` 对**不存在的分类**是静默失败或报错的（版本不一），
+ * 而我们用的是 `动画/连载中` 这种两级名字 —— 全新 qB 上它并不存在。
+ * 加种时 qB 自己会建（add 接口带 category 就建），但 worker 后期"挪分类"时不会，
+ * 所以那条路径要先建一次。已存在回 409，不算错。
+ * @param {string} category
+ */
+export async function ensureCategory(category) {
+  ensureConfigured()
+  const name = String(category || '').trim()
+  if (!name) throw fail('BAD_REQUEST', '分类名是空的')
+  try {
+    const list = await fetchQbGet(config.qb.base, P.categories, {}, config.qb.apiKey, 'QbCategories', 0)
+    if (list && typeof list === 'object' && list[name]) return { ok: true, existed: true }
+  } catch {
+    /* 查不到列表不影响建 —— 建的时候 409 也能说明它已经在了 */
+  }
+  const result = await sendQbWrite(P.createCategory, { category: name }, 'QbCreateCategory')
+  if (result.ok || result.status === 409) return { ok: true, existed: result.status === 409 }
+  throw fail('UPSTREAM', `qB 建分类失败：${failureHint(result)}`)
 }

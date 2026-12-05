@@ -15,6 +15,7 @@ import { matchByFolderIndex } from './../../db/relation.js'
 import {
   archiveDirOf,
   buildTags,
+  categoryFor,
   episodeOf,
   episodeOrder,
   kindOf,
@@ -387,8 +388,14 @@ export async function addDownloads({ animeId, subgroup = '', season = 1, items =
   const root = config.qb?.saveRoot
   const title = row.title_bgm || row.title_mikan || row.title_bgm_origin
   const savePath = archiveDirOf({ title, season, root })
-  /** 基础标签：`soraika`（本程序加的）+ `mid`（认回作品的关键）+ `sg`（字幕组） */
-  const baseTags = buildTags({ mikanId: row.mikan_id || '', subgroup })
+  /**
+   * 分类 = `动画/连载中`（剧场版落 `动画/剧场版`）。
+   * 这是**程序认「哪些种子是本程序的」的唯一依据** —— 标签全部让给人看，
+   * 靠标签里的 mid 认作品的老做法不再写新的（但老种子照样能读）。
+   */
+  const category = categoryFor({ root: config.qb?.category, weekday: row.weekday })
+  /** 标签：只放人看得懂的（字幕组 + 季号），画质/片源在循环里按条追加 */
+  const baseTags = buildTags({ subgroup, season })
 
   const added = []
   const failed = []
@@ -406,7 +413,7 @@ export async function addDownloads({ animeId, subgroup = '', season = 1, items =
      * 在名字里就没了，事后**推不出来**（旧系统 113/176 条就是这么丢的）。
      */
     const meta = metaOfText(item.title)
-    const tags = [baseTags, ...metaTagsOf(meta)].filter(Boolean).join(',')
+    const tags = [metaTagsOf(meta).join(','), baseTags].filter(Boolean).join(',')
     const hash = hashOfRelease(item)
     try {
       let result
@@ -454,7 +461,7 @@ export async function addDownloads({ animeId, subgroup = '', season = 1, items =
             filename: `${hash || Date.now()}.torrent`,
             savePath,
             tags,
-            category: config.qb?.category,
+            category,
             rename: preRename,
           })
           addedMeta = meta
@@ -463,10 +470,10 @@ export async function addDownloads({ animeId, subgroup = '', season = 1, items =
         } catch (err) {
           // 取不到种子文件就退回「把 URL 交给 qB」（有些镜像不支持服务端取）
           log.warn({ title: item.title, err: err.message }, 'downloads.add torrent-fetch fallback')
-          result = await qbAddTorrent({ url: torrentUrl, savePath, tags, category: config.qb?.category })
+          result = await qbAddTorrent({ url: torrentUrl, savePath, tags, category })
         }
       } else {
-        result = await qbAddTorrent({ url: magnet, savePath, tags, category: config.qb?.category })
+        result = await qbAddTorrent({ url: magnet, savePath, tags, category })
       }
       added.push({
         title: item.title,

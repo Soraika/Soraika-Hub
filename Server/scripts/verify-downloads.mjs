@@ -15,6 +15,9 @@ import { readFileSync } from 'node:fs'
 import {
   archiveDirOf,
   buildTags,
+  categoryFor,
+  categoryKindOf,
+  isOurCategory,
   episodeOf,
   episodeOrder,
   episodesOf,
@@ -56,14 +59,26 @@ check(mikanIdOf('', legacyName) === '4014', `标签空、从种子名认番剧 i
 check(subgroupOf('', legacyName) === '极影字幕社', `标签空、从种子名认字幕组 → ${subgroupOf('', legacyName)}`)
 check(episodeOf(legacyName) === '06', `标签空、从种子名取集数 → ${episodeOf(legacyName)}`)
 
-/* 新写法：mid: / sg:（加种时写的就是这一套，读写必须对称） */
-const newTags = buildTags({ mikanId: '4037', subgroup: '樱桃花字幕组' })
-check(mikanIdOf(newTags) === '4037' && subgroupOf(newTags) === '樱桃花字幕组', `新标签读写对称 → ${newTags}`)
-check(/^soraika,/.test(newTags), '新标签带 soraika 标记（qB 里能一键筛出自己的种子）')
+/* 新写法：**给人看的标签**（没有 res:/mid:/sg: 前缀，也没有 id）
+   身份由「归档目录名 + qB 分类」承载，标签只放人看得懂的字面值。 */
+const newTags = buildTags({ subgroup: '樱桃花字幕组', season: 2 })
+check(newTags === '第2季,樱桃花字幕组', `新标签是人话（季号 + 字幕组）→ ${newTags}`)
+check(!/mid:|sg:|soraika|res:/.test(newTags), '新标签里不再有一堆 id 前缀')
+check(subgroupOf(newTags) === '樱桃花字幕组', `从明文标签读回字幕组 → ${subgroupOf(newTags)}`)
+check(subgroupOf('1080P,简日内嵌,WEB-DL,LoliHouse') === 'LoliHouse', '混着画质/字幕/片源时仍能挑出字幕组')
+check(buildTags({ subgroup: '', season: 1 }) === '', '第一季、没字幕组 → 不打标签（不写空标签）')
+
+/* qB 分类：根名 + 三个子分类（qB 里显示成二级目录，人一眼看懂） */
+check(categoryFor({ root: '动画', weekday: 3 }) === '动画/连载中', `连载中 → ${categoryFor({ root: '动画', weekday: 3 })}`)
+check(categoryFor({ root: '动画', weekday: 7 }) === '动画/剧场版', '剧场版单独一堆')
+check(categoryFor({ root: '动画', kind: 'done' }) === '动画/已完成', `下完挪这里 → ${categoryFor({ root: '动画', kind: 'done' })}`)
+check(isOurCategory('动画/连载中', '动画') && !isOurCategory('手动分类', '动画'), '只认自己的分类（不擅自重排别人的）')
+check(categoryKindOf('动画/已完成', '动画') === '已完成', '能读出子分类名')
 
 /* 旧系统写坏的数据：`[2][21][null][null]` —— null 不是组名 */
 const brokenTag = 'soraika:[4037][相反的你和我 第二季][2][21][null][null]'
 check(subgroupOf(brokenTag) === '', `组名是 "null" 的脏数据不当成组名 → 「${subgroupOf(brokenTag)}」`)
+check(subgroupOf('1080P,null') === '', '明文标签里写坏的 null 也不算组名')
 
 /* 番剧 id 不能被当成集数（踩过：显示成「最新 4114 集」） */
 check(episodeOf('[4114][黑暗召唤师][1][null][370][LoliHouse]') === '', '认不出集数时回空串，不拿番剧 id 冒充')
@@ -163,11 +178,16 @@ check(!meta4.res && !meta4.sub && !meta4.src, '认不出就全空（改名后的
 
 const metaTags = metaTagsOf({ res: '1080P', sub: 'JPSC', src: '' })
 check(
-  metaTags.join(',') === 'res:1080P,sub:JPSC',
-  `元数据 → qB 标签（空值不写）→ ${metaTags.join(',')}`,
+  metaTags.join(',') === '1080P,JPSC',
+  `元数据 → qB 标签是字面值（空值不写）→ ${metaTags.join(',')}`,
 )
 const back = metaFromTags(['soraika', 'mid:4009', 'sg:喵萌奶茶屋', 'res:2160P', 'sub:简繁'])
-check(back.res === '2160P' && back.sub === '简繁' && back.src === '', `从标签读回来 → ${JSON.stringify(back)}`)
+check(back.res === '2160P' && back.sub === '简繁' && back.src === '', `老种子（带前缀）仍能读回来 → ${JSON.stringify(back)}`)
+const backNew = metaFromTags(['2160P', '简繁内封', 'BluRay', '喵萌奶茶屋'])
+check(
+  backNew.res === '2160P' && backNew.sub === '简繁内封' && backNew.src === 'BLURAY',
+  `新标签（字面值）也能按形状归类读回来 → ${JSON.stringify(backNew)}`,
+)
 check(
   releaseMetaTags({ res: '1080P' }, '[X][Y][12][720p]', 3)[0] === '1080P',
   '标签优先于名字（改名之后以标签为准）',

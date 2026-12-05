@@ -52,14 +52,39 @@ export function metaOfText(text) {
   return { res: resolutionOf(text), sub: subtitleOf(text), src: sourceOf(text) }
 }
 
-/** 元数据 → qB 标签（空值不写，标签越多越难在 qB 里看清） */
+/**
+ * 元数据 → qB 标签（**给人看**，不带 `res:` / `sub:` 这种机器前缀）
+ * ---------------------------------------------------------------------------
+ * 以前的写法是 `res:1080P,sub:简日内嵌,src:WEB-DL,mid:3990,sg:LoliHouse` ——
+ * 在 qB 界面里那是一排看不懂的 id 串，人想按画质筛还得先知道前缀是什么。
+ *
+ * 现在直接写字面值：`1080P` / `简日内嵌` / `WEB-DL` / `LoliHouse`。
+ * 分类这件事靠**值本身**就能做（`^\d{3,4}P$` 是画质、`WEB-DL|BluRay…` 是片源、
+ * 其余是中文字幕或字幕组名），读回来时用 `metaFromTags` 反推 —— 分类规则写在
+ * `metaFromTags` 一处，读写不会分叉。
+ *
+ * 「这是不是本程序加的种子」不再靠 `soraika` 标签，而是靠 **qB 分类**（`动画/连载中` 等）：
+ * 标签是给人看的，分类是给程序认的，各司其职。
+ */
 export function metaTagsOf(meta = {}) {
   const out = []
-  if (meta.res) out.push(`res:${meta.res}`)
-  if (meta.sub) out.push(`sub:${meta.sub}`)
-  if (meta.src) out.push(`src:${meta.src}`)
+  if (meta.res) out.push(meta.res)
+  if (meta.sub) out.push(meta.sub)
+  if (meta.src) out.push(meta.src)
   return out
 }
+
+/** 片源的取值集合（读回来时用它认出"这条标签是片源"） */
+const SOURCE_VALUES = new Set(['WEB-DL', 'WEB-RIP', 'WEBRIP', 'BLURAY', 'BDRIP', 'BD', 'HDTV', 'DVDRIP'])
+/** 一条标签是不是「片源」类 —— subgroupOf 排除用 */
+export const isSourceTag = (tag) => SOURCE_VALUES.has(String(tag || '').toUpperCase())
+/** 一条标签是不是「字幕」类（`简日内嵌` / `CHS` / `内封`…）—— 给 subgroupOf 排除用 */
+export const isSubtitleTag = (tag) => Boolean(String(tag || '').match(SUB_RE))
+
+/** 画质：`1080P` / `2160P` / `4K` / `8K` */
+const RES_VALUE = /^(\d{3,4}P|[48]K)$/
+/** 季号标签：`第2季` */
+const SEASON_VALUE = /^第\d+季$/
 
 /**
  * 从标签里读回元数据（历史种子没有这些标签 → 全空，交给名字兜底）
@@ -72,7 +97,20 @@ export function metaFromTags(tags = []) {
     }
     return ''
   }
-  return { res: pick('res:'), sub: pick('sub:'), src: pick('src:') }
+  const out = { res: pick('res:'), sub: pick('sub:'), src: pick('src:') }
+  /* 新写法的明文标签：按值的形状归类（旧种子有前缀，走到这里已经填上了） */
+  for (const tag of tags) {
+    const value = String(tag || '').trim()
+    if (!value) continue
+    const upper = value.toUpperCase()
+    if (!out.res && RES_VALUE.test(upper)) out.res = upper
+    else if (!out.src && SOURCE_VALUES.has(upper)) out.src = upper
+    /* 字幕只认「像字幕」的（简日内嵌 / CHS / 内封…）：
+       剩下的标签里还有**字幕组名**（`LoliHouse`），那不是"这一集是什么货"，
+       混进「画质/字幕/片源」那一列会让人以为 LoliHouse 是种编码。 */
+    else if (!out.sub && isSubtitleTag(value) && !SEASON_VALUE.test(value)) out.sub = value
+  }
+  return out
 }
 
 /**

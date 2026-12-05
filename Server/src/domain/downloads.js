@@ -114,6 +114,8 @@ export function seasonIndexOf(seasonDir) {
  */
 export const tagsOf = (tags) => String(tags || '').split(',').map((s) => s.trim()).filter(Boolean)
 
+import { isSourceTag, isSubtitleTag } from './release-tags.js'
+
 /** 旧系统偶尔会把 JS 的 null 写进标签（`[1][null][null]`）—— 那不是名字，别当数据用 */
 const isBlank = (v) => !v || String(v).trim() === '' || String(v).trim().toLowerCase() === 'null'
 
@@ -141,7 +143,7 @@ export function mikanIdOf(tags, name = '') {
  * 从标签（或种子名）里取字幕组名
  * 顺序：`sg:组名` → 旧格式最后一格（`[字幕组rssId][字幕组名]`）→ 空串交给调用方兜底
  */
-export function subgroupOf(tags, name = '') {
+export function subgroupOf(tags, name = '', known = []) {
   for (const tag of tagsOf(tags)) {
     const now = tag.match(/^sg:(.+)$/)
     if (now && !isBlank(now[1])) return now[1].trim()
@@ -150,8 +152,26 @@ export function subgroupOf(tags, name = '') {
     const old = legacyCells(tag)
     if (old && !isBlank(old.subgroup)) return old.subgroup.trim()
   }
+  /* 新写法：字幕组名直接是一个标签（不带前缀）。两种认法：
+     ① 在字幕组名字典里 → 最可靠（字典随面板打开/补齐长起来）
+     ② 剩下那个既不是画质也不是片源也不是季号的标签 → 就是它（兜底，允许叫错） */
+  const plain = tagsOf(tags).filter((tag) => {
+    if (isBlank(tag)) return false // `null` / 空串
+    /* 旧格式整串不是组名。这里不能只靠 legacyCells 的严格正则：
+       `[2][21][null][null]` 这种写坏的也带方括号，同样不是组名。 */
+    if (legacyCells(tag) || /\[[^\]]*]/.test(tag)) return false
+    const upper = tag.toUpperCase()
+    if (/^(\d{3,4}P|[48]K)$/.test(upper)) return false // 画质
+    if (isSourceTag(tag)) return false // 片源
+    if (isSubtitleTag(tag)) return false // 字幕（简日内嵌 / CHS …）
+    if (/^第\d+季$/.test(tag)) return false // 季号
+    if (/^\d+$/.test(tag)) return false
+    return true
+  })
+  const byDict = plain.find((tag) => (known || []).some((k) => String(k).trim() === tag))
+  if (byDict) return byDict.trim()
   const legacy = legacyCells(name)
-  return legacy && !isBlank(legacy.subgroup) ? legacy.subgroup.trim() : ''
+  return legacy && !isBlank(legacy.subgroup) ? legacy.subgroup.trim() : plain[0] || ''
 }
 
 /* ── 集数 ──────────────────────────────────────────────────────────────── */
@@ -366,12 +386,58 @@ export function archiveDirOf({ title, season = 1, root = DEFAULT_ROOT }) {
   return season > 0 ? `${base}/${safe}/Season ${pad(season)}` : `${base}/${safe}`
 }
 
-/** 加种时写的标签：`soraika`（标记）+ `mid:{Mikan 番剧 id}` + `sg:{字幕组}`；旧写法兼容见 mikanIdOf */
-export function buildTags({ mikanId = '', subgroup = '' } = {}) {
-  const tags = ['soraika']
-  if (mikanId) tags.push(`mid:${mikanId}`)
-  if (subgroup) tags.push(`sg:${String(subgroup).replace(/,/g, '，')}`)
+/**
+ * 加种时写的标签 —— **给人看的**（不再塞 `mid:` / `sg:` 这种 id 串）
+ * ---------------------------------------------------------------------------
+ * 以前一条种子挂 5~6 个标签：`soraika,mid:3990,sg:LoliHouse,res:1080P,sub:简日内嵌,src:WEB-DL`
+ * 在 qB 界面里那是一排看不懂的东西，人想按画质或字幕组筛都无从下手。
+ *
+ * 现在标签就是字面值：`1080P` / `简日内嵌` / `WEB-DL` / `LoliHouse` / `第2季`。
+ * 而「这条种子属于哪部番」由**归档目录名**（`/downloads/anime/{番名}/Season 01`）来表示 ——
+ * 那本来就是人一眼能看懂的，而且比标签更稳（qB 的 save_path 不会被人手改标签弄丢）。
+ * 「是不是本程序加的」看 **qB 分类**（`动画/连载中`），不靠特殊标签。
+ *
+ * 兼容：老种子上的 `mid:` / `sg:` / `soraika:[3990][番名]…` 继续能读（见 mikanIdOf / subgroupOf），
+ * 只是不再写新的。
+ */
+export function buildTags({ subgroup = '', season = 1 } = {}) {
+  const tags = []
+  if (Number(season) > 1) tags.push(`第${Number(season)}季`)
+  const group = String(subgroup || '').trim()
+  if (group) tags.push(group.replace(/,/g, '，'))
   return tags.join(',')
+}
+
+/* ── qB 分类（给人看的层级）────────────────────────────────────────────────
+ * qBittorrent 的分类名里带 `/` 会显示成**二级目录**，所以用一个根分类 + 三个子分类就够了：
+ *
+ *   动画/连载中   刚加的种子落这里（正在追）
+ *   动画/已完成   下完自动挪过来（worker 每 10 分钟扫一遍）
+ *   动画/剧场版   剧场版单独一堆（不按季归档）
+ *
+ * 为什么不用标签做这件事：标签是自由文本，容易被手动改掉；分类是 qB 的结构化字段，
+ * 界面上还有现成的筛选树。两边分工：**分类给机器认，标签给人看**。
+ */
+export const DEFAULT_CATEGORY_ROOT = '动画'
+
+/** 该落哪个分类（加种时用；`done` 用于 worker 完成后迁移） */
+export function categoryFor({ root, weekday, kind = 'active' } = {}) {
+  const base = String(root || DEFAULT_CATEGORY_ROOT).replace(/\/+$/, '')
+  const tail = kind === 'done' ? '已完成' : Number(weekday) === 7 ? '剧场版' : '连载中'
+  return `${base}/${tail}`
+}
+
+/** 这条分类是不是本程序的（`动画/xxx`） */
+export function isOurCategory(category, root) {
+  const base = String(root || DEFAULT_CATEGORY_ROOT)
+  return String(category || '') === base || String(category || '').startsWith(`${base}/`)
+}
+
+/** 分类末段（`动画/连载中` → `连载中`） */
+export function categoryKindOf(category, root) {
+  const base = String(root || DEFAULT_CATEGORY_ROOT)
+  const text = String(category || '')
+  return text.startsWith(`${base}/`) ? text.slice(base.length + 1) : ''
 }
 
 /* 归档目录名 → 作品的匹配规则搬到 domain/titles.js（db / 导入 / 下载页三处共用一套）。

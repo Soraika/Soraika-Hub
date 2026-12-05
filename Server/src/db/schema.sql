@@ -274,3 +274,37 @@ CREATE TABLE IF NOT EXISTS mikan_scan (
 --
 -- 设置表已启用，见文件上方 settings 表
 -- ============================================================================
+
+
+-- ============================================================================
+-- RSS 自动订阅（一部作品 + 一个字幕组 = 一行；空串 = 「全部字幕组」）
+-- ----------------------------------------------------------------------------
+-- 它是**用户的意图**，不是上游数据：重建 `anime` 不该清掉它，所以单独一张表，
+-- 只靠 `anime_id` 外键（整数）指过去。`mikan_id` 另存一份 —— 排期表重建后 id 可能变，
+-- 有它还能按 Mikan 身份把订阅认回新行。
+--
+-- 两个刻意的口径：
+--   · `subgroup_rss_id` 用空串表示「全部字幕组」，不用 NULL —— SQLite 的唯一约束
+--     对 NULL 不生效，用 NULL 会让同一部作品的「全部」订阅被重复插入成多行。
+--   · `last_hash` 只是**快速跳过**用的便条（Mikan 的 RSS 顺序不保证，中间会插老资源，
+--     拿它当水位会倒退）；真正的去重靠「已下载集数对比」。
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS subscription (
+  id                INTEGER PRIMARY KEY,
+  anime_id          INTEGER NOT NULL,          -- anime.id（作品主键）
+  mikan_id          TEXT,                      -- 来源 id 的副本（排期重建后认回作品用）
+  subgroup_rss_id   TEXT NOT NULL DEFAULT '',  -- 字幕组在该作品下的 rss id；空串 = 全部字幕组
+  subgroup_name     TEXT,
+  season            INTEGER DEFAULT 1,
+  enabled           INTEGER DEFAULT 1,
+  auto_download     INTEGER DEFAULT 1,         -- 0 = 只记录新集数，不往 qB 加种
+  mode              TEXT DEFAULT 'new',        -- 'new' = 只下新出的；'all' = 首次全部排上
+  last_hash         TEXT,                      -- 上次见到的最大资源 hash（仅用于快速跳过）
+  last_check_at     INTEGER,
+  last_added_count  INTEGER,                   -- 上一次检查加了几集（订阅页直接显示）
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  UNIQUE (anime_id, subgroup_rss_id)
+);
+CREATE INDEX IF NOT EXISTS idx_subscription_anime ON subscription(anime_id);
+CREATE INDEX IF NOT EXISTS idx_subscription_enabled ON subscription(enabled);

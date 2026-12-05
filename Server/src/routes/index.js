@@ -17,6 +17,7 @@ import { downloadsRouter } from './downloads.js'
 import { homeRouter } from './home.js'
 import { imgRouter } from './img.js'
 import { settingsRouter } from './settings.js'
+import { subscriptionsRouter } from './subscriptions.js'
 
 export const apiRouter = Router()
 
@@ -65,4 +66,5 @@ apiRouter.use(animeRouter)
 apiRouter.use(downloadsRouter)
 apiRouter.use(aiRouter)
 apiRouter.use(settingsRouter)
+apiRouter.use(subscriptionsRouter)
 apiRouter.use(imgRouter)

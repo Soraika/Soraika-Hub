@@ -161,8 +161,12 @@
               :subgroups="subgroups"
               :active-id="activeSubgroupId"
               :state="subgroupState"
+              :subscribed="currentSubscribed"
+              :busy="subBusy"
+              :subscribe-hint="subHint"
               @select="selectSubgroup"
               @retry="retryReleases"
+              @toggle-subscribe="toggleSubscribe"
             />
           </section>
 
@@ -238,6 +242,7 @@ import { IconChevronDown, IconExternalLink, IconStarFilled, IconX } from '@table
 import PosterImage from '@/components/common/PosterImage.vue'
 import StateBlock from '@/components/ui/StateBlock.vue'
 import DetailSkeleton from './DetailSkeleton.vue'
+import { createSubscription, deleteSubscription, fetchSubscriptionOptions } from '@/api/subscriptions'
 import SubgroupBar from './SubgroupBar.vue'
 import ReleaseList from './ReleaseList.vue'
 import DownloadList from './DownloadList.vue'
@@ -326,6 +331,94 @@ function selectSubgroup(id) {
 function retryReleases() {
   return isDownloads.value ? downloaded.retry() : mikan.retry()
 }
+
+/* ── 订阅（RSS 自动追番）────────────────────────────────────────────────────
+ * 为什么放在面板里、而不是"订阅页新建"：订阅的动作是「这一部、这一组」——
+ * 用户正是在看这部番、正在挑这一组的时候才想订阅。订阅页只负责"看和管"。
+ *
+ * 只读 + 两个动作：进面板时拉一次 options（哪个组已订阅），点按钮切换。
+ * 全部走 `/api/subscriptions/options/:animeId` 与 POST/DELETE，不在前端猜状态。
+ */
+const subOptions = ref([])
+const subBusy = ref(false)
+const subHint = ref('')
+const subState = ref('')            // '' | 'loading' | 'ready' | 'error'
+
+/** 字典：rssId → { subscribed, subscriptionId }（键用字符串，Mikan 的 id 可能是数字或字符串） */
+const subByRss = computed(() => {
+  const map = new Map()
+  for (const item of subOptions.value) {
+    const key = String(item.rssId ?? item.id ?? '')
+    if (key) map.set(key, item)
+  }
+  return map
+})
+
+const currentSubEntry = computed(() => {
+  const id = activeSubgroupId.value
+  if (id == null) return null
+  return subByRss.value.get(String(id)) || null
+})
+const currentSubscribed = computed(() => Boolean(currentSubEntry.value?.subscribed))
+const currentSubgroup = computed(() => subgroups.value.find((sg) => String(sg.id) === String(activeSubgroupId.value)) || null)
+
+async function loadSubOptions(animeId) {
+  if (!animeId) return
+  subState.value = 'loading'
+  subHint.value = ''
+  try {
+    const data = await fetchSubscriptionOptions(animeId)
+    subOptions.value = data?.items || []
+    subState.value = 'ready'
+  } catch (err) {
+    /* 订阅是附加功能：拉不到不该影响面板（资源区照样能用），只记一行说明 */
+    subOptions.value = []
+    subState.value = 'error'
+    subHint.value = err?.message ? `订阅状态没取到：${err.message}` : ''
+  }
+}
+
+async function toggleSubscribe() {
+  const animeId = props.data?.id
+  const sg = currentSubgroup.value
+  if (!animeId || !sg || subBusy.value) return
+  subBusy.value = true
+  subHint.value = ''
+  try {
+    if (currentSubscribed.value) {
+      const entry = currentSubEntry.value
+      if (entry?.subscriptionId != null) await deleteSubscription(entry.subscriptionId)
+      else if (entry?.id != null) await deleteSubscription(entry.id)
+      subHint.value = '已取消订阅'
+    } else {
+      await createSubscription({
+        animeId,
+        subgroupRssId: String(sg.id),
+        subgroupName: sg.name || '',
+        season: 1,
+        mode: 'new',
+        autoDownload: true,
+      })
+      subHint.value = '已订阅，之后有新集会自动加进下载'
+    }
+    await loadSubOptions(animeId)
+  } catch (err) {
+    subHint.value = err?.message || '订阅操作失败'
+  } finally {
+    subBusy.value = false
+  }
+}
+
+/* 换作品就重新拉一次订阅状态（同一个面板复用） */
+watch(
+  () => [props.data?.id, isDownloads.value],
+  ([animeId, downloadsMode]) => {
+    subOptions.value = []
+    subHint.value = ''
+    if (animeId && !downloadsMode) loadSubOptions(animeId)
+  },
+  { immediate: true },
+)
 
 /**
  * 集数 / 季解析（**AI 逐条**）

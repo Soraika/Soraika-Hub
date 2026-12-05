@@ -30,10 +30,29 @@
         {{ sg.name }}
       </button>
     </div>
+
+    <!-- 订阅这一组：RSS 自动追番的入口。
+         放在字幕组下面**一行**而不是每个 chip 上挂按钮 —— chip 是"选谁看"，订阅是"以后自动下"，
+         两个动作不同；挤在一个 chip 里既难点清楚，也容易误触。 -->
+    <div v-if="activeId != null && state === 'ready'" class="subscribe-row">
+      <button
+        class="sub-btn"
+        :class="{ on: subscribed }"
+        type="button"
+        :disabled="busy"
+        :title="subscribed ? '取消订阅后不再自动追这一组的新集' : '订阅后每周自动检查这一组的新集并加进下载'"
+        @click="$emit('toggle-subscribe')"
+      >
+        <IconBell :size="14" :fill="subscribed ? 'currentColor' : 'none'" />
+        {{ busy ? '处理中…' : subscribed ? '已订阅这一组' : '订阅这一组的新集' }}
+      </button>
+      <span v-if="subscribeHint" class="sub-hint">{{ subscribeHint }}</span>
+    </div>
   </section>
 </template>
 
 <script setup>
+import { IconBell } from '@tabler/icons-vue'
 import StateBlock from '@/components/ui/StateBlock.vue'
 
 /**
@@ -51,8 +70,14 @@ defineProps({
   activeId: { type: [Number, String], default: null },
   /** loading | error | empty | ready */
   state: { type: String, default: 'loading' },
+  /** 当前选中的这一组是否已被订阅（自动追新集） */
+  subscribed: { type: Boolean, default: false },
+  /** 订阅请求正在进行（按钮禁用 + 文案「处理中…」） */
+  busy: { type: Boolean, default: false },
+  /** 订阅状态的小字说明（失败原因 / 已订阅的提示），没有就不显示 */
+  subscribeHint: { type: String, default: '' },
 })
-defineEmits(['select', 'retry'])
+defineEmits(['select', 'retry', 'toggle-subscribe'])
 </script>
 
 <style scoped>
@@ -113,5 +138,45 @@ defineEmits(['select', 'retry'])
   background: var(--accent);
   color: var(--text-invert);
   font-weight: 600;
+}
+
+/* ── 订阅按钮（在字幕组下面一行）──────────────────────────────────────── */
+.subscribe-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+.sub-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  transition: color var(--dur-fast), border-color var(--dur-fast), background var(--dur-fast);
+}
+.sub-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+/* 已订阅：只染图标与文字，不整块反白 —— 它是个"状态"不是"主按钮" */
+.sub-btn.on {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--bg-hover);
+}
+.sub-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.sub-hint {
+  color: var(--text-tertiary);
+  font-size: 0.72rem;
 }
 </style>
